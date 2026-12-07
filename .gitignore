@@ -1,0 +1,17 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+backend/data/
+
+# Node / React
+node_modules/
+frontend/dist/
+.env
+.env.*
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db
