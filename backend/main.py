@@ -1,64 +1,114 @@
 from __future__ import annotations
 
-import json
 import os
+import re
+import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Generator, Literal, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import ForeignKey, String, Text, case, create_engine, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
+
+FRONTEND_DIST_DIR = BASE_DIR.parent / "frontend" / "dist"
+DEFAULT_DATABASE_URL = "postgresql+psycopg://postgres:postgres@localhost:5432/taskflow"
 
 StatusType = Literal["todo", "in-progress", "done"]
 PriorityType = Literal["low", "medium", "high"]
 SortType = Literal["newest", "oldest", "priority", "title"]
 
-PRIORITY_RANK: dict[str, int] = {"high": 3, "medium": 2, "low": 1}
-
-BASE_DIR = Path(__file__).resolve().parent
-DEFAULT_DATA_FILE = BASE_DIR / "data" / "items.json"
-FRONTEND_DIST_DIR = BASE_DIR.parent / "frontend" / "dist"
+WORKSPACE_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_-]{8,64}$")
 
 SEED_ITEMS = [
     {
-        "id": "seed-1",
         "title": "Review project requirements",
         "description": "Confirm core CRUD flows, filtering, and validation rules.",
         "category": "Planning",
         "priority": "high",
         "status": "done",
-        "createdAt": "2026-12-01T09:00:00.000Z",
-        "updatedAt": "2026-12-01T10:30:00.000Z",
     },
     {
-        "id": "seed-2",
-        "title": "Build REST API endpoints",
-        "description": "Implement GET, POST, PUT, PATCH, and DELETE handlers with JSON persistence.",
+        "title": "Connect PostgreSQL workspace storage",
+        "description": "Isolate tasks by workspace ID so every user gets their own board.",
         "category": "Backend",
         "priority": "high",
         "status": "in-progress",
-        "createdAt": "2026-12-02T11:15:00.000Z",
-        "updatedAt": "2026-12-02T14:00:00.000Z",
     },
     {
-        "id": "seed-3",
-        "title": "Add keyboard shortcuts and accessibility checks",
-        "description": "Ensure labels, focus management, and semantic landmarks work smoothly.",
+        "title": "Share or bookmark your board link",
+        "description": "Use the Copy Board Link button to keep your board synced across tabs.",
         "category": "Frontend",
         "priority": "medium",
         "status": "todo",
-        "createdAt": "2026-12-03T08:45:00.000Z",
-        "updatedAt": "2026-12-03T08:45:00.000Z",
     },
 ]
 
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def normalize_database_url(raw_url: str) -> str:
+    url = raw_url.strip()
+    if url.startswith("postgres://"):
+        return "postgresql+psycopg://" + url[len("postgres://") :]
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg://" + url[len("postgresql://") :]
+    return url
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class WorkspaceModel(Base):
+    __tablename__ = "workspaces"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    created_at: Mapped[str] = mapped_column(String(40), nullable=False)
+
+
+class ItemModel(Base):
+    __tablename__ = "items"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    title: Mapped[str] = mapped_column(String(120), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    category: Mapped[str] = mapped_column(String(40), nullable=False, default="General")
+    priority: Mapped[str] = mapped_column(String(16), nullable=False, default="medium")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="todo")
+    created_at: Mapped[str] = mapped_column(String(40), nullable=False)
+    updated_at: Mapped[str] = mapped_column(String(40), nullable=False)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "workspaceId": self.workspace_id,
+            "title": self.title,
+            "description": self.description,
+            "category": self.category,
+            "priority": self.priority,
+            "status": self.status,
+            "createdAt": self.created_at,
+            "updatedAt": self.updated_at,
+        }
 
 
 class ItemBase(BaseModel):
@@ -127,6 +177,7 @@ class ItemPatch(BaseModel):
 
 class Item(ItemBase):
     id: str
+    workspaceId: str
     createdAt: str
     updatedAt: str
 
@@ -151,89 +202,95 @@ class DeleteResponse(BaseModel):
     deleted: Item
 
 
-class ItemStore:
-    """Simple JSON-file backed store with atomic writes."""
-
-    def __init__(self, data_file: Path) -> None:
-        self.data_file = data_file
-        self._ensure_initialized()
-
-    def _ensure_initialized(self) -> None:
-        self.data_file.parent.mkdir(parents=True, exist_ok=True)
-        if not self.data_file.exists():
-            self.save(SEED_ITEMS)
-
-    def load(self) -> list[dict]:
-        self._ensure_initialized()
-        raw = self.data_file.read_text(encoding="utf-8").strip()
-        if not raw:
-            return []
-        return json.loads(raw)
-
-    def save(self, items: list[dict]) -> None:
-        self.data_file.parent.mkdir(parents=True, exist_ok=True)
-        temp_file = self.data_file.with_suffix(f".{os.getpid()}.tmp")
-        temp_file.write_text(json.dumps(items, indent=2), encoding="utf-8")
-        temp_file.replace(self.data_file)
+def get_workspace_id(
+    x_workspace_id: Optional[str] = Header(default=None, alias="X-Workspace-Id"),
+) -> str:
+    if not x_workspace_id or not WORKSPACE_ID_PATTERN.match(x_workspace_id.strip()):
+        raise HTTPException(
+            status_code=400,
+            detail="Missing or invalid X-Workspace-Id header (8-64 alphanumeric, '-' or '_' chars).",
+        )
+    return x_workspace_id.strip()
 
 
-def filter_and_sort_items(
-    items: list[dict],
-    search: str,
-    status: str,
-    priority: str,
-    sort: SortType,
-) -> list[dict]:
-    query = search.strip().lower()
-    filtered = []
-    for item in items:
-        if status != "all" and item.get("status") != status:
-            continue
-        if priority != "all" and item.get("priority") != priority:
-            continue
-        if query:
-            haystack = " ".join(
-                [
-                    item.get("title", ""),
-                    item.get("description", ""),
-                    item.get("category", ""),
-                ]
-            ).lower()
-            if query not in haystack:
-                continue
-        filtered.append(item)
+def ensure_workspace(db: Session, workspace_id: str, seed_if_new: bool = False) -> None:
+    existing = db.get(WorkspaceModel, workspace_id)
+    if existing is not None:
+        return
 
-    if sort == "oldest":
-        return sorted(filtered, key=lambda i: i.get("createdAt", ""))
-    if sort == "priority":
-        return sorted(filtered, key=lambda i: PRIORITY_RANK.get(i.get("priority", ""), 0), reverse=True)
-    if sort == "title":
-        return sorted(filtered, key=lambda i: i.get("title", "").lower())
-    return sorted(filtered, key=lambda i: i.get("updatedAt", ""), reverse=True)
+    now = utc_now_iso()
+    db.add(WorkspaceModel(id=workspace_id, created_at=now))
+    if seed_if_new:
+        for seed in SEED_ITEMS:
+            db.add(
+                ItemModel(
+                    id=str(uuid.uuid4()),
+                    workspace_id=workspace_id,
+                    title=seed["title"],
+                    description=seed["description"],
+                    category=seed["category"],
+                    priority=seed["priority"],
+                    status=seed["status"],
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
 
 
-def create_app(data_file: Path | str | None = None) -> FastAPI:
-    resolved_data_file = Path(data_file) if data_file else DEFAULT_DATA_FILE
-    store = ItemStore(resolved_data_file)
+def create_app(database_url: Optional[str] = None) -> FastAPI:
+    resolved_url = normalize_database_url(
+        database_url or os.getenv("DATABASE_URL") or DEFAULT_DATABASE_URL
+    )
+    engine_kwargs: dict = {"pool_pre_ping": True}
+    if resolved_url.startswith("sqlite"):
+        engine_kwargs["connect_args"] = {"check_same_thread": False}
 
-    app = FastAPI(title="TaskFlow CRUD API", version="2.0.0")
+    engine = create_engine(resolved_url, **engine_kwargs)
+    SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    schema_lock = threading.Lock()
+    schema_ready = False
+
+    def ensure_schema() -> None:
+        nonlocal schema_ready
+        if schema_ready:
+            return
+        with schema_lock:
+            if not schema_ready:
+                Base.metadata.create_all(bind=engine)
+                schema_ready = True
+
+    def get_db() -> Generator[Session, None, None]:
+        ensure_schema()
+        db = SessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    allowed_origins_raw = os.getenv(
+        "ALLOWED_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000",
+    )
+    allowed_origins = [origin.strip() for origin in allowed_origins_raw.split(",") if origin.strip()]
+
+    app = FastAPI(title="TaskFlow CRUD API (PostgreSQL)", version="3.0.0")
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://localhost:5173",
-            "http://127.0.0.1:5173",
-            "http://localhost:3000",
-            "http://127.0.0.1:3000",
-        ],
+        allow_origins=allowed_origins,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
     )
 
     @app.get("/api/health")
-    def health() -> dict:
-        return {"ok": True, "timestamp": utc_now_iso()}
+    def health(db: Session = Depends(get_db)) -> dict:
+        db.execute(select(1))
+        return {"ok": True, "database": "connected", "timestamp": utc_now_iso()}
 
     @app.get("/api/items", response_model=ItemListResponse)
     def list_items(
@@ -241,79 +298,154 @@ def create_app(data_file: Path | str | None = None) -> FastAPI:
         status: str = Query(default="all"),
         priority: str = Query(default="all"),
         sort: SortType = Query(default="newest"),
+        workspace_id: str = Depends(get_workspace_id),
+        db: Session = Depends(get_db),
     ) -> ItemListResponse:
-        items = store.load()
-        result = filter_and_sort_items(items, search, status, priority, sort)
+        ensure_workspace(db, workspace_id, seed_if_new=True)
+
+        all_rows = db.scalars(
+            select(ItemModel).where(ItemModel.workspace_id == workspace_id)
+        ).all()
+
         summary = Summary(
-            total=len(items),
-            todo=sum(1 for i in items if i.get("status") == "todo"),
-            inProgress=sum(1 for i in items if i.get("status") == "in-progress"),
-            done=sum(1 for i in items if i.get("status") == "done"),
+            total=len(all_rows),
+            todo=sum(1 for row in all_rows if row.status == "todo"),
+            inProgress=sum(1 for row in all_rows if row.status == "in-progress"),
+            done=sum(1 for row in all_rows if row.status == "done"),
         )
-        return ItemListResponse(items=result, summary=summary)
+
+        stmt = select(ItemModel).where(ItemModel.workspace_id == workspace_id)
+        if status != "all":
+            stmt = stmt.where(ItemModel.status == status)
+        if priority != "all":
+            stmt = stmt.where(ItemModel.priority == priority)
+
+        query = search.strip().lower()
+        if sort == "oldest":
+            stmt = stmt.order_by(ItemModel.created_at.asc())
+        elif sort == "priority":
+            priority_order = case(
+                (ItemModel.priority == "high", 3),
+                (ItemModel.priority == "medium", 2),
+                else_=1,
+            )
+            stmt = stmt.order_by(priority_order.desc(), ItemModel.updated_at.desc())
+        elif sort == "title":
+            stmt = stmt.order_by(ItemModel.title.asc())
+        else:
+            stmt = stmt.order_by(ItemModel.updated_at.desc())
+
+        rows = db.scalars(stmt).all()
+        if query:
+            rows = [
+                row
+                for row in rows
+                if query in f"{row.title} {row.description} {row.category}".lower()
+            ]
+
+        return ItemListResponse(items=[row.to_dict() for row in rows], summary=summary)
 
     @app.post("/api/items", response_model=ItemResponse, status_code=201)
-    def create_item(payload: ItemCreate) -> ItemResponse:
+    def create_item(
+        payload: ItemCreate,
+        workspace_id: str = Depends(get_workspace_id),
+        db: Session = Depends(get_db),
+    ) -> ItemResponse:
+        ensure_workspace(db, workspace_id, seed_if_new=False)
         now = utc_now_iso()
-        new_item = {
-            "id": str(uuid.uuid4()),
+        row = ItemModel(
+            id=str(uuid.uuid4()),
+            workspace_id=workspace_id,
             **payload.model_dump(),
-            "createdAt": now,
-            "updatedAt": now,
-        }
-        items = store.load()
-        items.insert(0, new_item)
-        store.save(items)
-        return ItemResponse(item=new_item)
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        return ItemResponse(item=row.to_dict())
 
     @app.get("/api/items/{item_id}", response_model=ItemResponse)
-    def get_item(item_id: str) -> ItemResponse:
-        items = store.load()
-        for item in items:
-            if item.get("id") == item_id:
-                return ItemResponse(item=item)
-        raise HTTPException(status_code=404, detail="Item not found.")
+    def get_item(
+        item_id: str,
+        workspace_id: str = Depends(get_workspace_id),
+        db: Session = Depends(get_db),
+    ) -> ItemResponse:
+        row = db.scalar(
+            select(ItemModel).where(
+                ItemModel.id == item_id,
+                ItemModel.workspace_id == workspace_id,
+            )
+        )
+        if row is None:
+            raise HTTPException(status_code=404, detail="Item not found.")
+        return ItemResponse(item=row.to_dict())
 
     @app.put("/api/items/{item_id}", response_model=ItemResponse)
-    def replace_item(item_id: str, payload: ItemUpdate) -> ItemResponse:
-        items = store.load()
-        for idx, item in enumerate(items):
-            if item.get("id") == item_id:
-                updated = {
-                    **item,
-                    **payload.model_dump(),
-                    "updatedAt": utc_now_iso(),
-                }
-                items[idx] = updated
-                store.save(items)
-                return ItemResponse(item=updated)
-        raise HTTPException(status_code=404, detail="Item not found.")
+    def replace_item(
+        item_id: str,
+        payload: ItemUpdate,
+        workspace_id: str = Depends(get_workspace_id),
+        db: Session = Depends(get_db),
+    ) -> ItemResponse:
+        row = db.scalar(
+            select(ItemModel).where(
+                ItemModel.id == item_id,
+                ItemModel.workspace_id == workspace_id,
+            )
+        )
+        if row is None:
+            raise HTTPException(status_code=404, detail="Item not found.")
+
+        for field, value in payload.model_dump().items():
+            setattr(row, field, value)
+        row.updated_at = utc_now_iso()
+        db.commit()
+        db.refresh(row)
+        return ItemResponse(item=row.to_dict())
 
     @app.patch("/api/items/{item_id}", response_model=ItemResponse)
-    def patch_item(item_id: str, payload: ItemPatch) -> ItemResponse:
-        items = store.load()
-        updates = payload.model_dump(exclude_unset=True)
-        for idx, item in enumerate(items):
-            if item.get("id") == item_id:
-                updated = {
-                    **item,
-                    **updates,
-                    "updatedAt": utc_now_iso(),
-                }
-                items[idx] = updated
-                store.save(items)
-                return ItemResponse(item=updated)
-        raise HTTPException(status_code=404, detail="Item not found.")
+    def patch_item(
+        item_id: str,
+        payload: ItemPatch,
+        workspace_id: str = Depends(get_workspace_id),
+        db: Session = Depends(get_db),
+    ) -> ItemResponse:
+        row = db.scalar(
+            select(ItemModel).where(
+                ItemModel.id == item_id,
+                ItemModel.workspace_id == workspace_id,
+            )
+        )
+        if row is None:
+            raise HTTPException(status_code=404, detail="Item not found.")
+
+        for field, value in payload.model_dump(exclude_unset=True).items():
+            setattr(row, field, value)
+        row.updated_at = utc_now_iso()
+        db.commit()
+        db.refresh(row)
+        return ItemResponse(item=row.to_dict())
 
     @app.delete("/api/items/{item_id}", response_model=DeleteResponse)
-    def delete_item(item_id: str) -> DeleteResponse:
-        items = store.load()
-        for idx, item in enumerate(items):
-            if item.get("id") == item_id:
-                deleted = items.pop(idx)
-                store.save(items)
-                return DeleteResponse(deleted=deleted)
-        raise HTTPException(status_code=404, detail="Item not found.")
+    def delete_item(
+        item_id: str,
+        workspace_id: str = Depends(get_workspace_id),
+        db: Session = Depends(get_db),
+    ) -> DeleteResponse:
+        row = db.scalar(
+            select(ItemModel).where(
+                ItemModel.id == item_id,
+                ItemModel.workspace_id == workspace_id,
+            )
+        )
+        if row is None:
+            raise HTTPException(status_code=404, detail="Item not found.")
+
+        deleted_data = row.to_dict()
+        db.delete(row)
+        db.commit()
+        return DeleteResponse(deleted=deleted_data)
 
     if FRONTEND_DIST_DIR.exists():
         assets_dir = FRONTEND_DIST_DIR / "assets"

@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
-import { createItem, deleteItem, fetchItems, patchItem, updateItem } from "./api.js";
+import {
+  createItem,
+  createNewWorkspaceId,
+  deleteItem,
+  fetchItems,
+  getOrCreateWorkspaceId,
+  patchItem,
+  updateItem,
+} from "./api.js";
 
 const STATUS_LABELS = {
   todo: "To Do",
@@ -46,6 +54,7 @@ function formatDate(isoString) {
 }
 
 export default function App() {
+  const [workspaceId, setWorkspaceId] = useState(() => getOrCreateWorkspaceId());
   const [items, setItems] = useState([]);
   const [summary, setSummary] = useState({ total: 0, todo: 0, inProgress: 0, done: 0 });
   const [loading, setLoading] = useState(true);
@@ -82,7 +91,7 @@ export default function App() {
   const loadItems = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await fetchItems({
+      const data = await fetchItems(workspaceId, {
         ...filters,
         search: debouncedSearch,
       });
@@ -93,11 +102,27 @@ export default function App() {
     } finally {
       setLoading(false);
     }
-  }, [debouncedSearch, filters.priority, filters.sort, filters.status, showToast]);
+  }, [debouncedSearch, filters.priority, filters.sort, filters.status, showToast, workspaceId]);
 
   useEffect(() => {
     loadItems();
   }, [loadItems]);
+
+  async function handleCopyBoardLink() {
+    try {
+      await navigator.clipboard.writeText(window.location.href);
+      showToast("Board link copied");
+    } catch {
+      showToast("Copy the URL from your address bar to share this board");
+    }
+  }
+
+  function handleNewBoard() {
+    const nextId = createNewWorkspaceId();
+    setFilters(INITIAL_FILTERS);
+    setWorkspaceId(nextId);
+    showToast("Created a fresh private board");
+  }
 
   async function handleCreateSubmit(event) {
     event.preventDefault();
@@ -111,7 +136,7 @@ export default function App() {
 
     setSubmitting(true);
     try {
-      await createItem({
+      await createItem(workspaceId, {
         title,
         description: createForm.description.trim(),
         category: createForm.category.trim() || "General",
@@ -131,7 +156,7 @@ export default function App() {
   async function handleQuickStatus(item) {
     const nextStatus = NEXT_STATUS[item.status] || "todo";
     try {
-      await patchItem(item.id, { status: nextStatus });
+      await patchItem(workspaceId, item.id, { status: nextStatus });
       showToast(`Moved to ${STATUS_LABELS[nextStatus]}`);
       await loadItems();
     } catch (err) {
@@ -152,7 +177,7 @@ export default function App() {
 
     setSavingEdit(true);
     try {
-      await updateItem(editingItem.id, {
+      await updateItem(workspaceId, editingItem.id, {
         title,
         description: editingItem.description.trim(),
         category: editingItem.category.trim() || "General",
@@ -172,7 +197,7 @@ export default function App() {
   async function handleConfirmDelete() {
     if (!deletingItem) return;
     try {
-      await deleteItem(deletingItem.id);
+      await deleteItem(workspaceId, deletingItem.id);
       setDeletingItem(null);
       showToast("Item deleted");
       await loadItems();
@@ -187,7 +212,22 @@ export default function App() {
         <div className="container header-inner">
           <div>
             <h1>TaskFlow</h1>
-            <p className="subtitle">FastAPI + React CRUD item manager</p>
+            <p className="subtitle">FastAPI + React + PostgreSQL CRUD</p>
+            <div className="workspace-bar">
+              <span className="workspace-pill" title={workspaceId}>
+                Board: <code>{workspaceId.slice(0, 8)}</code>
+              </span>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={handleCopyBoardLink}
+              >
+                Copy Board Link
+              </button>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={handleNewBoard}>
+                New Board
+              </button>
+            </div>
           </div>
           <div className="stats-grid" aria-label="Task summary">
             <div className="stat-card">
