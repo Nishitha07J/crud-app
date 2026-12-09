@@ -276,6 +276,9 @@ def create_app(database_url: Optional[str] = None) -> FastAPI:
         "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000",
     )
     allowed_origins = [origin.strip() for origin in allowed_origins_raw.split(",") if origin.strip()]
+    render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip()
+    if render_url and render_url not in allowed_origins:
+        allowed_origins.append(render_url)
 
     app = FastAPI(title="TaskFlow CRUD API (PostgreSQL)", version="3.0.0")
 

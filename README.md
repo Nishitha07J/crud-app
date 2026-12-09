@@ -41,3 +41,14 @@ cd backend
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 To run tests against a real PostgreSQL test database, set `TEST_DATABASE_URL` before running `pytest`.
+
+## Deploying on Render
+
+This repository includes a `render.yaml` Blueprint and multi-stage `Dockerfile`:
+
+1. Push to GitHub (already connected at `https://github.com/Nishitha07J/crud-app`).
+2. In the [Render Dashboard](https://dashboard.render.com/), click **New + → Blueprint** (or open `https://render.com/deploy?repo=https://github.com/Nishitha07J/crud-app`).
+3. Select the `Nishitha07J/crud-app` repository and click **Deploy Blueprint**.
+   Render will automatically create:
+   - `taskflow-db` (managed PostgreSQL database)
+   - `taskflow-app` (Docker web service serving both FastAPI and the built React SPA, wired to `DATABASE_URL`).
